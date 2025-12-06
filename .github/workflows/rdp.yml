@@ -1,329 +1,304 @@
-name: ZeroTier RDP Access
+name: ZeroTier RDP Windows
 
 on:
   workflow_dispatch:
     inputs:
-      timeout_minutes:
-        description: 'RDP Session Duration (minutes)'
+      duration:
+        description: 'Session Duration (minutes)'
         required: true
-        default: '120'
+        default: '60'
         type: choice
         options:
-        - '30'
-        - '60'
-        - '120'
-        - '240'
-        - '360'
-
-env:
-  ZEROTIER_NETWORK_ID: ${{ secrets.ZEROTIER_NETWORK_ID }}
-  ZEROTIER_API_TOKEN: ${{ secrets.ZEROTIER_API_TOKEN }}
+          - '30'
+          - '60'
+          - '120'
+          - '180'
 
 jobs:
-  windows-rdp:
+  setup-rdp:
     runs-on: windows-latest
-    timeout-minutes: ${{ github.event.inputs.timeout_minutes || 120 }}
-
+    timeout-minutes: ${{ (github.event.inputs.duration || 60) + 10 }}
+    
     steps:
-      # Step 1: Install ZeroTier
-      - name: Install ZeroTier One
-        run: |
-          Write-Host "Downloading ZeroTier..."
-          $downloadUrl = "https://download.zerotier.com/dist/ZeroTier%20One.msi"
-          $installerPath = "$env:TEMP\zerotier-setup.msi"
-          
-          # Download
-          Invoke-WebRequest -Uri $downloadUrl -OutFile $installerPath -UseBasicParsing
-          
-          # Install silently
-          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait -NoNewWindow
-          
-          # Cleanup
-          Remove-Item $installerPath -Force -ErrorAction SilentlyContinue
-          
-          # Wait for service
-          Start-Sleep -Seconds 10
-          Write-Host "✅ ZeroTier installed successfully"
+    # Step 1: First, configure RDP
+    - name: Configure Windows RDP
+      shell: powershell
+      run: |
+        Write-Host "=== Step 1: Configuring RDP ==="
+        
+        # Enable Remote Desktop
+        Set-ItemProperty -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server" -Name "fDenyTSConnections" -Value 0 -Force
+        
+        # Disable Network Level Authentication for compatibility
+        Set-ItemProperty -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp" -Name "UserAuthentication" -Value 0 -Force
+        
+        # Allow RDP in Windows Firewall
+        netsh advfirewall firewall delete rule name="RDP" 2>$null
+        netsh advfirewall firewall add rule name="RDP" dir=in action=allow protocol=TCP localport=3389
+        
+        # Restart Terminal Services
+        Restart-Service TermService -Force
+        
+        Write-Host "RDP enabled on port 3389"
 
-      # Step 2: Enable RDP
-      - name: Configure Remote Desktop
-        run: |
-          Write-Host "Configuring RDP..."
-          
-          # Enable RDP
-          Set-ItemProperty -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server" `
-            -Name "fDenyTSConnections" -Value 0 -Force
-          
-          # Disable NLA for easier connection
-          Set-ItemProperty -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp" `
-            -Name "UserAuthentication" -Value 0 -Force
-          
-          # Configure security layer
-          Set-ItemProperty -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp" `
-            -Name "SecurityLayer" -Value 1 -Force
-          
-          # Firewall rule for RDP
-          netsh advfirewall firewall delete rule name="RDP-ZeroTier" | Out-Null
-          netsh advfirewall firewall add rule name="RDP-ZeroTier" `
-            dir=in action=allow protocol=TCP localport=3389 `
-            description="Allow RDP via ZeroTier"
-          
-          # Restart service
-          Restart-Service TermService -Force
-          
-          Write-Host "✅ RDP configured successfully"
+    # Step 2: Create RDP user
+    - name: Create RDP User
+      id: create_user
+      shell: powershell
+      run: |
+        Write-Host "=== Step 2: Creating RDP User ==="
+        
+        # Generate random password
+        Add-Type -AssemblyName System.Web
+        $password = [System.Web.Security.Membership]::GeneratePassword(12, 2)
+        
+        # Create user
+        $securePassword = ConvertTo-SecureString $password -AsPlainText -Force
+        
+        # Check if user exists
+        $userExists = Get-LocalUser -Name "GitHubRDP" -ErrorAction SilentlyContinue
+        if ($userExists) {
+            Set-LocalUser -Name "GitHubRDP" -Password $securePassword
+            Write-Host "Updated existing user"
+        } else {
+            New-LocalUser -Name "GitHubRDP" -Password $securePassword -AccountNeverExpires -PasswordNeverExpires
+            Write-Host "Created new user"
+        }
+        
+        # Add to required groups
+        Add-LocalGroupMember -Group "Administrators" -Member "GitHubRDP" -ErrorAction SilentlyContinue
+        Add-LocalGroupMember -Group "Remote Desktop Users" -Member "GitHubRDP" -ErrorAction SilentlyContinue
+        
+        # Output to GitHub environment
+        "RDP_USER=GitHubRDP" | Out-File -FilePath $env:GITHUB_ENV -Append
+        "RDP_PASS=$password" | Out-File -FilePath $env:GITHUB_ENV -Append
+        
+        Write-Host "User: GitHubRDP"
+        Write-Host "Password: $password"
+        Write-Host "User created successfully"
 
-      # Step 3: Create RDP User
-      - name: Create RDP User Account
-        id: create_user
-        run: |
-          # Generate secure random password
-          $password = -join ((48..57) + (65..90) + (97..122) | Get-Random -Count 16 | % {[char]$_})
-          $special = -join ((33..47) | Get-Random -Count 2 | % {[char]$_})
-          $finalPassword = $password + $special
-          
-          # Create secure password object
-          $securePassword = ConvertTo-SecureString $finalPassword -AsPlainText -Force
-          
-          # Create user
-          New-LocalUser -Name "GitHubRDP" `
-            -Password $securePassword `
-            -AccountNeverExpires `
-            -PasswordNeverExpires `
-            -ErrorAction Stop
-          
-          # Add to groups
-          Add-LocalGroupMember -Group "Administrators" -Member "GitHubRDP" -ErrorAction Stop
-          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "GitHubRDP" -ErrorAction Stop
-          
-          # Store credentials
-          "RDP_USERNAME=GitHubRDP" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "RDP_PASSWORD=$finalPassword" | Out-File -FilePath $env:GITHUB_ENV -Append
-          
-          Write-Host "✅ User created: GitHubRDP"
-          Write-Host "🔒 Password saved to environment"
+    # Step 3: Install ZeroTier
+    - name: Install ZeroTier
+      shell: powershell
+      run: |
+        Write-Host "=== Step 3: Installing ZeroTier ==="
+        
+        # Download ZeroTier
+        $url = "https://download.zerotier.com/dist/ZeroTier%20One.msi"
+        $output = "$env:TEMP\zerotier.msi"
+        
+        Write-Host "Downloading ZeroTier..."
+        Invoke-WebRequest -Uri $url -OutFile $output -UseBasicParsing
+        
+        # Install silently
+        Write-Host "Installing ZeroTier..."
+        Start-Process msiexec.exe -Wait -ArgumentList "/i", "`"$output`"", "/quiet", "/norestart"
+        
+        # Wait a bit for installation
+        Start-Sleep -Seconds 10
+        
+        # Remove installer
+        Remove-Item $output -Force
+        
+        Write-Host "ZeroTier installed successfully"
 
-      # Step 4: Join ZeroTier Network
-      - name: Join ZeroTier Network
-        id: join_zerotier
-        run: |
-          Write-Host "Joining ZeroTier network..."
-          
-          # Ensure service is running
-          Start-Service ZeroTierOneService -ErrorAction SilentlyContinue
-          Start-Sleep -Seconds 5
-          
-          # Join network
-          $joinOutput = & "C:\Program Files (x86)\ZeroTier\One\zerotier-cli.bat" join $env:ZEROTIER_NETWORK_ID
-          Write-Host "Join output: $joinOutput"
-          
-          # Get node ID
-          $infoOutput = & "C:\Program Files (x86)\ZeroTier\One\zerotier-cli.bat" info
-          Write-Host "ZeroTier Info: $infoOutput"
-          
-          # Extract node ID (10 character hex)
-          if ($infoOutput -match '([a-f0-9]{10})') {
-              $nodeId = $matches[1]
-              "ZEROTIER_NODE_ID=$nodeId" | Out-File -FilePath $env:GITHUB_ENV -Append
-              Write-Host "✅ Node ID: $nodeId"
-          } else {
-              Write-Error "Failed to extract Node ID"
-              exit 1
-          }
-          
-          Start-Sleep -Seconds 3
+    # Step 4: Join ZeroTier Network
+    - name: Join ZeroTier Network
+      id: join_network
+      shell: powershell
+      run: |
+        Write-Host "=== Step 4: Joining ZeroTier Network ==="
+        
+        # Ensure service is running
+        Start-Service ZeroTierOneService -ErrorAction SilentlyContinue
+        Start-Sleep -Seconds 5
+        
+        # Get network ID from secrets
+        $networkId = "${{ secrets.ZEROTIER_NETWORK_ID }}"
+        Write-Host "Joining network: $networkId"
+        
+        # Join network
+        & "C:\Program Files (x86)\ZeroTier\One\zerotier-cli.bat" join $networkId
+        
+        # Get node ID
+        $info = & "C:\Program Files (x86)\ZeroTier\One\zerotier-cli.bat" info
+        Write-Host "ZeroTier Info: $info"
+        
+        # Extract node ID - simpler method
+        $nodeId = ($info -split ' ')[2]
+        if ($nodeId.Length -eq 10) {
+            "NODE_ID=$nodeId" | Out-File -FilePath $env:GITHUB_ENV -Append
+            Write-Host "Node ID: $nodeId"
+        } else {
+            # Alternative extraction
+            if ($info -match '([a-f0-9]{10})') {
+                $nodeId = $matches[1]
+                "NODE_ID=$nodeId" | Out-File -FilePath $env:GITHUB_ENV -Append
+                Write-Host "Node ID (regex): $nodeId"
+            } else {
+                Write-Host "Could not extract Node ID, using manual method"
+                "NODE_ID=unknown" | Out-File -FilePath $env:GITHUB_ENV -Append
+            }
+        }
+        
+        Write-Host "Joined network successfully"
 
-      # Step 5: Auto-Approve Node via API
-      - name: Auto-Approve ZeroTier Node
-        run: |
-          $nodeId = $env:ZEROTIER_NODE_ID
-          $networkId = $env:ZEROTIER_NETWORK_ID
-          $apiToken = $env:ZEROTIER_API_TOKEN
-          
-          Write-Host "Auto-approving node $nodeId in network $networkId"
-          
-          # Prepare API request
-          $headers = @{
-              "Authorization" = "token $apiToken"
-              "Content-Type" = "application/json"
-          }
-          
-          $body = @{
-              config = @{
-                  authorized = $true
-                  name = "github-runner-$env:GITHUB_RUN_ID"
-                  description = "GitHub Actions RDP Runner"
-              }
-          } | ConvertTo-Json
-          
-          $apiUrl = "https://api.zerotier.com/api/v1/network/$networkId/member/$nodeId"
-          
-          # Send approval request
-          try {
-              $response = Invoke-RestMethod -Uri $apiUrl -Method POST -Headers $headers -Body $body
-              Write-Host "✅ Node approved successfully"
-              Write-Host "Response: $($response | ConvertTo-Json -Compress)"
-          }
-          catch {
-              Write-Error "Failed to approve node: $_"
-              Write-Host "Trying GET to check status..."
-              
-              # Check current status
-              $status = Invoke-RestMethod -Uri $apiUrl -Method GET -Headers $headers
-              Write-Host "Current status: $($status | ConvertTo-Json -Compress)"
-              
-              if ($status.config.authorized -eq $true) {
-                  Write-Host "✅ Node already approved"
-              } else {
-                  exit 1
-              }
-          }
-          
-          Start-Sleep -Seconds 5
+    # Step 5: Auto-Approve Node
+    - name: Auto-Approve ZeroTier Node
+      shell: powershell
+      run: |
+        Write-Host "=== Step 5: Auto-approving Node ==="
+        
+        $networkId = "${{ secrets.ZEROTIER_NETWORK_ID }}"
+        $apiToken = "${{ secrets.ZEROTIER_API_TOKEN }}"
+        $nodeId = "$env:NODE_ID"
+        
+        Write-Host "Network: $networkId"
+        Write-Host "Node: $nodeId"
+        
+        if ($nodeId -eq "unknown") {
+            Write-Host "Skipping auto-approve (node ID unknown)"
+            return
+        }
+        
+        # Prepare API request
+        $headers = @{
+            "Authorization" = "token $apiToken"
+        }
+        
+        $body = @{
+            config = @{
+                authorized = $true
+            }
+        } | ConvertTo-Json
+        
+        $url = "https://api.zerotier.com/api/v1/network/$networkId/member/$nodeId"
+        
+        Write-Host "Sending approval request..."
+        
+        # Try multiple times
+        $maxAttempts = 5
+        $attempt = 1
+        
+        while ($attempt -le $maxAttempts) {
+            try {
+                Write-Host "Attempt $attempt of $maxAttempts..."
+                $response = Invoke-RestMethod -Uri $url -Method POST -Headers $headers -Body $body -ContentType "application/json"
+                Write-Host "✅ Node approved successfully!"
+                break
+            }
+            catch {
+                Write-Host "Attempt $attempt failed: $_"
+                if ($attempt -eq $maxAttempts) {
+                    Write-Host "⚠️  Could not auto-approve. You may need to approve manually in ZeroTier Central."
+                }
+                Start-Sleep -Seconds 10
+                $attempt++
+            }
+        }
 
-      # Step 6: Get ZeroTier IP Address
-      - name: Get ZeroTier IP
-        id: get_ip
-        run: |
-          Write-Host "Waiting for IP assignment..."
-          
-          $maxRetries = 12
-          $retryCount = 0
-          $ztIp = $null
-          
-          while (-not $ztIp -and $retryCount -lt $maxRetries) {
-              $networks = & "C:\Program Files (x86)\ZeroTier\One\zerotier-cli.bat" listnetworks
-              Write-Host "Network status (attempt $($retryCount+1)):"
-              Write-Host $networks
-              
-              # Extract IP address from listnetworks output
-              if ($networks -match '(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})') {
-                  $ztIp = $matches[1]
-                  Write-Host "✅ Found IP: $ztIp"
-                  "ZEROTIER_IP=$ztIp" | Out-File -FilePath $env:GITHUB_ENV -Append
-                  break
-              }
-              
-              $retryCount++
-              if ($retryCount -lt $maxRetries) {
-                  Write-Host "IP not assigned yet, waiting 10 seconds..."
-                  Start-Sleep -Seconds 10
-              }
-          }
-          
-          if (-not $ztIp) {
-              Write-Error "Failed to get ZeroTier IP after $maxRetries attempts"
-              exit 1
-          }
+    # Step 6: Get ZeroTier IP
+    - name: Get ZeroTier IP Address
+      id: get_ip
+      shell: powershell
+      run: |
+        Write-Host "=== Step 6: Getting ZeroTier IP ==="
+        
+        Write-Host "Waiting for IP assignment (max 2 minutes)..."
+        
+        $ip = $null
+        $maxWait = 12  # 12 * 10 seconds = 2 minutes
+        $waitCount = 0
+        
+        while (-not $ip -and $waitCount -lt $maxWait) {
+            $waitCount++
+            Write-Host "Check $waitCount of $maxWait..."
+            
+            # Get network status
+            $status = & "C:\Program Files (x86)\ZeroTier\One\zerotier-cli.bat" listnetworks
+            
+            Write-Host "Status:"
+            Write-Host $status
+            
+            # Try to extract IP
+            if ($status -match '(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})') {
+                $ip = $matches[1]
+                Write-Host "✅ Found IP: $ip"
+                "ZEROTIER_IP=$ip" | Out-File -FilePath $env:GITHUB_ENV -Append
+                break
+            }
+            
+            if ($waitCount -lt $maxWait) {
+                Write-Host "Waiting 10 seconds..."
+                Start-Sleep -Seconds 10
+            }
+        }
+        
+        if (-not $ip) {
+            Write-Host "⚠️  Could not get IP automatically"
+            Write-Host "Please check ZeroTier Central and assign IP manually"
+            "ZEROTIER_IP=PENDING_MANUAL_APPROVAL" | Out-File -FilePath $env:GITHUB_ENV -Append
+        }
 
-      # Step 7: Verify RDP Connection
-      - name: Verify RDP Port
-        run: |
-          $ip = $env:ZEROTIER_IP
-          Write-Host "Testing RDP connectivity to $ip:3389"
-          
-          # Test TCP connection
-          $tcpClient = New-Object System.Net.Sockets.TcpClient
-          try {
-              $asyncResult = $tcpClient.BeginConnect($ip, 3389, $null, $null)
-              $waitResult = $asyncResult.AsyncWaitHandle.WaitOne(10000, $false)
-              
-              if ($waitResult -and $tcpClient.Connected) {
-                  $tcpClient.EndConnect($asyncResult)
-                  Write-Host "✅ RDP port is open and accessible"
-              } else {
-                  Write-Warning "⚠️  RDP port not immediately accessible, but continuing..."
-              }
-          }
-          catch {
-              Write-Warning "⚠️  Connection test failed: $_"
-          }
-          finally {
-              $tcpClient.Close()
-          }
+    # Step 7: Display Connection Info
+    - name: Show RDP Connection Details
+      shell: powershell
+      run: |
+        Write-Host ""
+        Write-Host "══════════════════════════════════════════════════════════════"
+        Write-Host "                  RDP CONNECTION INFORMATION"
+        Write-Host "══════════════════════════════════════════════════════════════"
+        Write-Host ""
+        Write-Host "▸ ZeroTier Network ID: ${{ secrets.ZEROTIER_NETWORK_ID }}"
+        Write-Host "▸ ZeroTier IP Address: $env:ZEROTIER_IP"
+        Write-Host "▸ RDP Username: $env:RDP_USER"
+        Write-Host "▸ RDP Password: $env:RDP_PASS"
+        Write-Host ""
+        Write-Host "▸ RDP Port: 3389"
+        Write-Host "▸ Session Duration: ${{ github.event.inputs.duration || 60 }} minutes"
+        Write-Host ""
+        Write-Host "══════════════════════════════════════════════════════════════"
+        Write-Host "INSTRUCTIONS:"
+        Write-Host "══════════════════════════════════════════════════════════════"
+        Write-Host "1. Install ZeroTier on your local PC"
+        Write-Host "2. Join network: ${{ secrets.ZEROTIER_NETWORK_ID }}"
+        Write-Host "3. Open Remote Desktop (mstsc.exe)"
+        Write-Host "4. Connect to: $env:ZEROTIER_IP"
+        Write-Host "5. Username: $env:RDP_USER"
+        Write-Host "6. Password: $env:RDP_PASS"
+        Write-Host ""
+        Write-Host "⚠️  If IP shows 'PENDING_MANUAL_APPROVAL':"
+        Write-Host "   • Go to https://my.zerotier.com"
+        Write-Host "   • Find your network"
+        Write-Host "   • Approve the pending node"
+        Write-Host "   • Assign an IP address"
+        Write-Host "══════════════════════════════════════════════════════════════"
+        Write-Host ""
 
-      # Step 8: Display Connection Info
-      - name: Display Connection Details
-        run: |
-          Write-Host ""
-          Write-Host "═" * 60
-          Write-Host "🎯 RDP CONNECTION READY"
-          Write-Host "═" * 60
-          Write-Host "IP Address: $env:ZEROTIER_IP"
-          Write-Host "Username:   $env:RDP_USERNAME"
-          Write-Host "Password:   $env:RDP_PASSWORD"
-          Write-Host ""
-          Write-Host "📋 Instructions:"
-          Write-Host "1. Install ZeroTier on your local machine"
-          Write-Host "2. Join network ID: $env:ZEROTIER_NETWORK_ID"
-          Write-Host "3. Open Remote Desktop Connection (mstsc.exe)"
-          Write-Host "4. Enter: $env:ZEROTIER_IP"
-          Write-Host "5. Username: $env:RDP_USERNAME"
-          Write-Host "6. Password: $env:RDP_PASSWORD"
-          Write-Host ""
-          Write-Host "⏱️  Session will timeout in ${{ github.event.inputs.timeout_minutes || 120 }} minutes"
-          Write-Host "═" * 60
-          Write-Host ""
-
-      # Step 9: Keep Alive
-      - name: Maintain RDP Session
-        run: |
-          $startTime = Get-Date
-          $timeoutMinutes = ${{ github.event.inputs.timeout_minutes || 120 }}
-          $checkInterval = 30 # seconds
-          
-          Write-Host "RDP session active. Press 'Cancel workflow' to terminate early."
-          Write-Host ""
-          
-          while ($true) {
-              $elapsed = (Get-Date) - $startTime
-              $minutesElapsed = [math]::Round($elapsed.TotalMinutes, 1)
-              $minutesRemaining = [math]::Max(0, $timeoutMinutes - $minutesElapsed)
-              
-              # Display status every minute
-              if ([math]::Round($elapsed.TotalSeconds) % 60 -eq 0) {
-                  Write-Host "[$(Get-Date -Format 'HH:mm:ss')] Active - $minutesRemaining minutes remaining"
-                  Write-Host "  IP: $env:ZEROTIER_IP | User: $env:RDP_USERNAME"
-                  
-                  # Verify ZeroTier is still connected
-                  try {
-                      $ztStatus = & "C:\Program Files (x86)\ZeroTier\One\zerotier-cli.bat" listnetworks
-                      if ($ztStatus -notmatch 'OK') {
-                          Write-Warning "ZeroTier connection issue detected"
-                      }
-                  } catch {
-                      Write-Warning "Failed to check ZeroTier status"
-                  }
-              }
-              
-              # Check if timeout reached
-              if ($minutesElapsed -ge $timeoutMinutes) {
-                  Write-Host "⏰ Timeout reached. Session ending..."
-                  break
-              }
-              
-              Start-Sleep -Seconds $checkInterval
-          }
-
-      # Step 10: Cleanup (Always runs)
-      - name: Cleanup ZeroTier
-        if: always()
-        run: |
-          Write-Host "Cleaning up ZeroTier..."
-          
-          # Leave network
-          & "C:\Program Files (x86)\ZeroTier\One\zerotier-cli.bat" leave $env:ZEROTIER_NETWORK_ID 2>$null
-          
-          # Remove from network via API (optional)
-          try {
-              $headers = @{
-                  "Authorization" = "token $env:ZEROTIER_API_TOKEN"
-              }
-              $apiUrl = "https://api.zerotier.com/api/v1/network/$env:ZEROTIER_NETWORK_ID/member/$env:ZEROTIER_NODE_ID"
-              Invoke-RestMethod -Uri $apiUrl -Method DELETE -Headers $headers | Out-Null
-              Write-Host "✅ Removed from ZeroTier network"
-          } catch {
-              Write-Host "⚠️  Could not remove via API (may have already been removed)"
-          }
-          
-          Write-Host "Cleanup completed"
+    # Step 8: Keep Session Alive
+    - name: Maintain Session
+      shell: powershell
+      run: |
+        Write-Host "=== Step 8: Keeping session alive ==="
+        
+        $durationMinutes = ${{ github.event.inputs.duration || 60 }}
+        $endTime = (Get-Date).AddMinutes($durationMinutes)
+        
+        Write-Host "Session will end at: $endTime"
+        Write-Host "Press 'Cancel workflow' in GitHub to end early"
+        
+        # Display countdown
+        while ((Get-Date) -lt $endTime) {
+            $remaining = [math]::Round(($endTime - (Get-Date)).TotalMinutes, 1)
+            Write-Host "[$(Get-Date -Format 'HH:mm:ss')] Session active - $remaining minutes remaining"
+            
+            # Every 5 minutes, verify RDP is still working
+            if ([int](Get-Date -Format 'mm') % 5 -eq 0) {
+                Write-Host "  ✓ RDP service status: $(Get-Service TermService | Select-Object -ExpandProperty Status)"
+            }
+            
+            # Wait 1 minute
+            Start-Sleep -Seconds 60
+        }
+        
+        Write-Host "⏰ Session time completed"
