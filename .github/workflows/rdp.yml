@@ -1,0 +1,192 @@
+name: RDP via ZeroTier
+
+on:
+  workflow_dispatch:
+
+jobs:
+  secure-rdp:
+    runs-on: windows-latest
+    timeout-minutes: 3600
+
+    steps:
+      - name: Configure Core RDP Settings
+        run: |
+          # Enable Remote Desktop
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+                             -Name "fDenyTSConnections" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                             -Name "UserAuthentication" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                             -Name "SecurityLayer" -Value 0 -Force
+          
+          # Allow RDP in firewall
+          netsh advfirewall firewall delete rule name="RDP-ZeroTier"
+          netsh advfirewall firewall add rule name="RDP-ZeroTier" `
+            dir=in action=allow protocol=TCP localport=3389
+          
+          Restart-Service -Name TermService -Force
+
+      - name: Create RDP User with Secure Password
+        run: |
+          # Generate strong password
+          Add-Type -AssemblyName System.Security
+          function Generate-Password {
+              $charSet = @{
+                  Upper   = [char[]](65..90)
+                  Lower   = [char[]](97..122)
+                  Number  = [char[]](48..57)
+                  Special = ([char[]](33..47) + [char[]](58..64) +
+                             [char[]](91..96) + [char[]](123..126))
+              }
+              $rawPassword = @()
+              $rawPassword += $charSet.Upper | Get-Random -Count 4
+              $rawPassword += $charSet.Lower | Get-Random -Count 4
+              $rawPassword += $charSet.Number | Get-Random -Count 4
+              $rawPassword += $charSet.Special | Get-Random -Count 4
+              return -join ($rawPassword | Sort-Object { Get-Random })
+          }
+          
+          $password = Generate-Password
+          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
+          
+          # Create user
+          New-LocalUser -Name "RDP" -Password $securePass -AccountNeverExpires
+          Add-LocalGroupMember -Group "Administrators" -Member "RDP"
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDP"
+          
+          # Store credentials
+          echo "RDP_USER=RDP" >> $env:GITHUB_ENV
+          echo "RDP_PASSWORD=$password" >> $env:GITHUB_ENV
+          
+          Write-Host "User created successfully"
+
+      - name: Install ZeroTier
+        run: |
+          # Download and install ZeroTier
+          $ztUrl = "https://download.zerotier.com/dist/ZeroTier%20One.msi"
+          $installerPath = "$env:TEMP\zerotier.msi"
+          
+          Invoke-WebRequest -Uri $ztUrl -OutFile $installerPath
+          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
+          
+          # Wait for service to start
+          Start-Sleep -Seconds 10
+
+      - name: Join ZeroTier Network
+        run: |
+          # Join network using network ID from secrets
+          $networkId = "${{ secrets.ZEROTIER_NETWORK_ID }}"
+          
+          # Start ZeroTier service if not running
+          Start-Service -Name "ZeroTierOneService" -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 5
+          
+          # Join network
+          & "C:\Program Files (x86)\ZeroTier\One\zerotier-cli.bat" join $networkId
+          
+          # Wait for network authorization and get IP
+          $retries = 0
+          $maxRetries = 30
+          $ztIP = $null
+          
+          while (-not $ztIP -and $retries -lt $maxRetries) {
+              Start-Sleep -Seconds 5
+              try {
+                  $status = & "C:\Program Files (x86)\ZeroTier\One\zerotier-cli.bat" listnetworks
+                  if ($status -match "(\d+\.\d+\.\d+\.\d+)") {
+                      $ztIP = $matches[1]
+                      Write-Host "ZeroTier IP found: $ztIP"
+                  }
+              } catch {
+                  Write-Host "Waiting for ZeroTier connection... Attempt $($retries+1)/$maxRetries"
+              }
+              $retries++
+          }
+          
+          if (-not $ztIP) {
+              Write-Error "Failed to get ZeroTier IP after $maxRetries attempts"
+              & "C:\Program Files (x86)\ZeroTier\One\zerotier-cli.bat" listnetworks
+              exit 1
+          }
+          
+          echo "ZEROTIER_IP=$ztIP" >> $env:GITHUB_ENV
+
+      - name: Verify RDP Accessibility
+        run: |
+          Write-Host "ZeroTier IP: $env:ZEROTIER_IP"
+          
+          # Test RDP port
+          $testResult = Test-NetConnection -ComputerName $env:ZEROTIER_IP -Port 3389 -WarningAction SilentlyContinue
+          
+          if (-not $testResult.TcpTestSucceeded) {
+              Write-Warning "TCP test failed, trying alternative method..."
+              
+              # Try telnet style test
+              $tcpClient = New-Object System.Net.Sockets.TcpClient
+              try {
+                  $connection = $tcpClient.BeginConnect($env:ZEROTIER_IP, 3389, $null, $null)
+                  $wait = $connection.AsyncWaitHandle.WaitOne(5000, $false)
+                  if ($wait -and $tcpClient.Connected) {
+                      $tcpClient.EndConnect($connection)
+                      Write-Host "RDP port is accessible"
+                  } else {
+                      Write-Error "RDP port not accessible"
+                      exit 1
+                  }
+              } catch {
+                  Write-Error "Connection test failed: $_"
+                  exit 1
+              } finally {
+                  $tcpClient.Close()
+              }
+          } else {
+              Write-Host "RDP connectivity successful!"
+          }
+
+      - name: Display Connection Details
+        run: |
+          Write-Host "`n" + "="*50
+          Write-Host "RDP ACCESS INFORMATION"
+          Write-Host "="*50
+          Write-Host "ZeroTier IP: $env:ZEROTIER_IP"
+          Write-Host "Username: $env:RDP_USER"
+          Write-Host "Password: $env:RDP_PASSWORD"
+          Write-Host "`nInstructions:"
+          Write-Host "1. Install ZeroTier on your local machine"
+          Write-Host "2. Join network ID: ${{ secrets.ZEROTIER_NETWORK_ID }}"
+          Write-Host "3. Open Remote Desktop Connection (mstsc)"
+          Write-Host "4. Connect to: $env:ZEROTIER_IP"
+          Write-Host "="*50
+          Write-Host "`n"
+
+      - name: Maintain Connection
+        run: |
+          # Keep the runner alive
+          $startTime = Get-Date
+          $timeoutMinutes = 3500  # Just under workflow timeout
+          
+          while ($true) {
+              $elapsed = (Get-Date) - $startTime
+              $minutesLeft = $timeoutMinutes - [math]::Round($elapsed.TotalMinutes)
+              
+              if ($minutesLeft -le 0) {
+                  Write-Host "Time limit reached, exiting..."
+                  break
+              }
+              
+              Write-Host "[$(Get-Date -Format 'HH:mm:ss')] RDP Active - Time left: $minutesLeft minutes"
+              Write-Host "IP: $env:ZEROTIER_IP | User: $env:RDP_USER"
+              
+              # Verify ZeroTier is still connected
+              try {
+                  $status = & "C:\Program Files (x86)\ZeroTier\One\zerotier-cli.bat" info
+                  if ($status -notmatch "ONLINE") {
+                      Write-Warning "ZeroTier connection lost, attempting to reconnect..."
+                      & "C:\Program Files (x86)\ZeroTier\One\zerotier-cli.bat" join "${{ secrets.ZEROTIER_NETWORK_ID }}"
+                  }
+              } catch {
+                  Write-Warning "Error checking ZeroTier status: $_"
+              }
+              
+              Start-Sleep -Seconds 300  # Sleep for 5 minutes
+          }
